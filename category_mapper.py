@@ -24,6 +24,73 @@ GENERIC_TITLE = "You are bidding on the item in the picture."
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
+# Fixed Retail Price remap table (Original -> Change to).
+# Any price not listed here (blank, $0, 50+, or a non-whole-dollar value like
+# 9.99) is left completely unchanged.
+RETAIL_PRICE_MAP = {
+    1: 12, 2: 13, 3: 14, 4: 15, 5: 16, 6: 17, 7: 17, 8: 20, 9: 20, 10: 21,
+    11: 22, 12: 22, 13: 22, 14: 23, 15: 23, 16: 28, 17: 27, 18: 28, 19: 29,
+    20: 29, 21: 30, 22: 31, 23: 31, 24: 31, 25: 35, 26: 36, 27: 36, 28: 37,
+    29: 38, 30: 38, 31: 38, 32: 39, 33: 39, 34: 40, 35: 40, 36: 41, 37: 41,
+    38: 45, 39: 45, 40: 49, 41: 49, 42: 50, 43: 50, 44: 51, 45: 51, 46: 55,
+    47: 55, 48: 57, 49: 59,
+}
+
+
+def _normalize_header(name):
+    """Lowercase a header and strip spaces/underscores/hyphens, so
+    'Retail Price', 'retail_price', 'RETAIL-PRICE', and 'RetailPrice' all
+    collapse to the same string: 'retailprice'."""
+    return ''.join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def _find_column(df, target_name):
+    """Find a column matching target_name, ignoring case, spacing, and
+    underscore/hyphen style. Returns the real column name as it appears in
+    df (so we don't rename anything), or None if not found."""
+    normalized_target = _normalize_header(target_name)
+    for col in df.columns:
+        if _normalize_header(col) == normalized_target:
+            return col
+    return None
+
+
+# The columns this script reads/writes by exact name. Any header that
+# matches one of these ignoring case/spacing/underscores gets renamed to
+# this exact spelling, so a manifest with 'retail_price' or 'TITLE' works
+# the same as one with 'Retail Price' or 'Title'.
+CANONICAL_HEADERS = ['Title', 'Description', 'Retail Price', 'Category']
+
+
+def normalize_headers(df):
+    """Rename any case/spacing variant of a known column to its canonical
+    spelling (see CANONICAL_HEADERS), so the rest of the pipeline can match
+    on exact column names without worrying how the manifest capitalized them."""
+    rename_map = {}
+    for canonical in CANONICAL_HEADERS:
+        found = _find_column(df, canonical)
+        if found and found != canonical:
+            rename_map[found] = canonical
+    return df.rename(columns=rename_map) if rename_map else df
+
+
+def _remap_retail_price(value):
+    """Look up one Retail Price value in RETAIL_PRICE_MAP.
+
+    Only exact whole-dollar matches (e.g. 9 or "$9") are remapped. Anything
+    else -- blank, out of range, or a value with cents -- is returned as-is.
+    """
+    if pd.isna(value):
+        return value
+    try:
+        number = float(str(value).replace('$', '').replace(',', '').strip())
+    except (ValueError, TypeError):
+        return value
+    if number.is_integer() and int(number) in RETAIL_PRICE_MAP:
+        return RETAIL_PRICE_MAP[int(number)]
+    return value
+
+
 # Category mapping dictionary
 CATEGORY_MAPPING = {
     10976: "Appliances",
@@ -124,6 +191,10 @@ def prepare_dataframe(df, bin_location="", truck_number="", max_rows=None):
     Apply the blank-cell fill logic and the optional bulk overwrites
     (Bin Location / Truck Number) to a single file's DataFrame.
     """
+    # Fix up header casing/spacing first (e.g. 'retail_price' -> 'Retail Price')
+    # so every check below can match on the exact expected name.
+    df = normalize_headers(df)
+
     # --- 1. BLANK CELL FILL LOGIC ---
     if 'Title' in df.columns:
         df['Title'] = df['Title'].apply(lambda x: GENERIC_TITLE if pd.isna(x) or str(x).strip() == '' else x)
@@ -133,6 +204,7 @@ def prepare_dataframe(df, bin_location="", truck_number="", max_rows=None):
 
     if 'Retail Price' in df.columns:
         df['Retail Price'] = df['Retail Price'].apply(lambda x: 0 if pd.isna(x) or str(x).strip() == '' else x)
+        df['Retail Price'] = df['Retail Price'].apply(_remap_retail_price)
 
     # --- 2. PER-FILE OVERWRITE LOGIC (BIN & TRUCK) ---
     if bin_location and bin_location.strip():
@@ -408,6 +480,7 @@ def render_category_mapper():
             try:
                 uf.seek(0)
                 df = pd.read_excel(uf)
+                df = normalize_headers(df)
                 error = None if 'Title' in df.columns else "Missing required 'Title' column"
             except Exception as e:
                 df, error = None, f"Could not read file: {str(e)}"
