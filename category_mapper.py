@@ -55,25 +55,6 @@ def _find_column(df, target_name):
     return None
 
 
-# The columns this script reads/writes by exact name. Any header that
-# matches one of these ignoring case/spacing/underscores gets renamed to
-# this exact spelling, so a manifest with 'retail_price' or 'TITLE' works
-# the same as one with 'Retail Price' or 'Title'.
-CANONICAL_HEADERS = ['Title', 'Description', 'Retail Price', 'Category']
-
-
-def normalize_headers(df):
-    """Rename any case/spacing variant of a known column to its canonical
-    spelling (see CANONICAL_HEADERS), so the rest of the pipeline can match
-    on exact column names without worrying how the manifest capitalized them."""
-    rename_map = {}
-    for canonical in CANONICAL_HEADERS:
-        found = _find_column(df, canonical)
-        if found and found != canonical:
-            rename_map[found] = canonical
-    return df.rename(columns=rename_map) if rename_map else df
-
-
 def _remap_retail_price(value):
     """Look up one Retail Price value in RETAIL_PRICE_MAP.
 
@@ -190,21 +171,24 @@ def prepare_dataframe(df, bin_location="", truck_number="", max_rows=None):
     """
     Apply the blank-cell fill logic and the optional bulk overwrites
     (Bin Location / Truck Number) to a single file's DataFrame.
+
+    Columns are matched ignoring case/spacing (see _find_column) but are
+    NEVER renamed -- the output file keeps the exact header text the input
+    file had, since downstream systems match on it.
     """
-    # Fix up header casing/spacing first (e.g. 'retail_price' -> 'Retail Price')
-    # so every check below can match on the exact expected name.
-    df = normalize_headers(df)
-
     # --- 1. BLANK CELL FILL LOGIC ---
-    if 'Title' in df.columns:
-        df['Title'] = df['Title'].apply(lambda x: GENERIC_TITLE if pd.isna(x) or str(x).strip() == '' else x)
+    title_col = _find_column(df, 'Title')
+    if title_col:
+        df[title_col] = df[title_col].apply(lambda x: GENERIC_TITLE if pd.isna(x) or str(x).strip() == '' else x)
 
-    if 'Description' in df.columns:
-        df['Description'] = df['Description'].apply(lambda x: "." if pd.isna(x) or str(x).strip() == '' else x)
+    description_col = _find_column(df, 'Description')
+    if description_col:
+        df[description_col] = df[description_col].apply(lambda x: "." if pd.isna(x) or str(x).strip() == '' else x)
 
-    if 'Retail Price' in df.columns:
-        df['Retail Price'] = df['Retail Price'].apply(lambda x: 0 if pd.isna(x) or str(x).strip() == '' else x)
-        df['Retail Price'] = df['Retail Price'].apply(_remap_retail_price)
+    retail_col = _find_column(df, 'Retail Price')
+    if retail_col:
+        df[retail_col] = df[retail_col].apply(lambda x: 0 if pd.isna(x) or str(x).strip() == '' else x)
+        df[retail_col] = df[retail_col].apply(_remap_retail_price)
 
     # --- 2. PER-FILE OVERWRITE LOGIC (BIN & TRUCK) ---
     if bin_location and bin_location.strip():
@@ -219,7 +203,7 @@ def prepare_dataframe(df, bin_location="", truck_number="", max_rows=None):
     if max_rows and max_rows > 0:
         df = df.head(max_rows)
 
-    if 'Category' not in df.columns:
+    if not _find_column(df, 'Category'):
         df['Category'] = None
 
     return df
@@ -261,6 +245,8 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
     file_state = {}
     ui = {}
     per_file_rows = {}   # fid -> [(row_index, title), ...] needing a GPT call
+    title_cols = {}      # fid -> actual Title column name (original header casing)
+    category_cols = {}   # fid -> actual Category column name (original header casing)
     overall_total = 0
 
     st.markdown("### ⏳ Processing all files at the same time")
@@ -270,11 +256,15 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
     # Set up a live progress block for each file and collect its rows
     for fid, job in enumerate(jobs):
         df = job['df']
+        title_col = _find_column(df, 'Title')
+        category_col = _find_column(df, 'Category')
+        title_cols[fid] = title_col
+        category_cols[fid] = category_col
         skipped_items = []
         gpt_rows = []
 
         for idx, row in df.iterrows():
-            title = row['Title']
+            title = row[title_col]
             if pd.isna(title) or str(title).strip() == '' or str(title).strip() == GENERIC_TITLE:
                 skipped_items.append(f"Row {idx + 2}: Skipped category mapping (No unique title)")
             else:
@@ -340,7 +330,7 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
                 state = file_state[fid]
                 state['processed'] += 1
                 if code:
-                    jobs[fid]['df'].at[idx, 'Category'] = code
+                    jobs[fid]['df'].at[idx, category_cols[fid]] = code
                     state['success'] += 1
                 else:
                     state['failed'] += 1
@@ -480,8 +470,7 @@ def render_category_mapper():
             try:
                 uf.seek(0)
                 df = pd.read_excel(uf)
-                df = normalize_headers(df)
-                error = None if 'Title' in df.columns else "Missing required 'Title' column"
+                error = None if _find_column(df, 'Title') else "Missing required 'Title' column"
             except Exception as e:
                 df, error = None, f"Could not read file: {str(e)}"
             file_data.append({'name': uf.name, 'df': df, 'error': error, 'bin': '', 'truck': ''})
