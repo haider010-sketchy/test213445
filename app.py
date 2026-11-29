@@ -10,6 +10,9 @@ import time
 import sys
 import importlib.util
 import traceback
+import hmac
+import hashlib
+import streamlit.components.v1 as components
 from category_mapper import render_category_mapper
 
 
@@ -120,6 +123,62 @@ def decrypt_gemini_keys():
 # Decrypt API keys at startup
 GEMINI_API_KEYS = decrypt_gemini_keys()
 
+# --- Login + "Remember me" ---
+APP_PASSWORD = "nick123"
+REMEMBER_COOKIE = "nextgen_remember"
+REMEMBER_DAYS = 30          # "Remember me" ticked: stay signed in this long
+SESSION_HOURS = 12          # not ticked: stay signed in until the browser closes (max 12 h)
+
+def _remember_key():
+    """Key that signs the remember-me cookie. Changing APP_PASSWORD (or adding/changing
+    AUTH_SECRET in Streamlit secrets) signs every remembered browser out."""
+    try:
+        extra = str(st.secrets.get("AUTH_SECRET", ""))
+    except Exception:
+        extra = ""
+    return hashlib.sha256(f"nextgen-remember|{extra}|{APP_PASSWORD}".encode()).digest()
+
+def make_remember_token(seconds):
+    expires = str(int(time.time()) + int(seconds))
+    sig = hmac.new(_remember_key(), expires.encode(), hashlib.sha256).hexdigest()
+    return f"{expires}.{sig}"
+
+def is_valid_remember_token(token):
+    try:
+        expires, sig = str(token).split(".", 1)
+        if int(expires) < time.time():
+            return False
+    except (TypeError, ValueError):
+        return False
+    good = hmac.new(_remember_key(), expires.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig.encode(), good.encode())
+
+def read_browser_cookie(name):
+    try:
+        return st.context.cookies.get(name)
+    except Exception:
+        return None
+
+def render_cookie_action():
+    """Sets or deletes the remember-me cookie in the visitor's browser (tiny hidden script)."""
+    action = st.session_state.get('cookie_action')
+    if not action:
+        return
+    if action[0] == "set":
+        _, token, max_age = action
+        cookie = f"{REMEMBER_COOKIE}={token}; path=/" + (f"; max-age={int(max_age)}" if max_age else "")
+    else:
+        cookie = f"{REMEMBER_COOKIE}=; path=/; max-age=0"
+    components.html(f"""
+    <script>
+    (function() {{
+      var doc = document, loc = location;
+      try {{ doc = window.parent.document; loc = window.parent.location; }} catch (e) {{}}
+      doc.cookie = "{cookie}; SameSite=Lax" + (loc.protocol === "https:" ? "; Secure" : "");
+    }})();
+    </script>
+    """, height=0)
+
 # Page Configuration
 st.set_page_config(
     page_title="Business Intelligence Suite",
@@ -136,7 +195,11 @@ if 'sidebar_state' not in st.session_state:
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-    
+
+    /* hide the 0-height remember-me cookie script so it leaves no gap */
+    div[data-testid="stElementContainer"]:has(iframe[height="0"]),
+    .element-container:has(iframe[height="0"]) { display: none !important; }
+
     :root {
         --font-family: 'Inter', sans-serif;
         --bg-color-main: #F8F9FA;
@@ -647,6 +710,12 @@ setTimeout(checkSidebar, 1000);
 """, unsafe_allow_html=True)
 
 # Session State Management
+if 'remember_checked' not in st.session_state:
+    # New visit (or page refresh): a valid remember-me cookie signs the user straight in.
+    # (Own flag, because amazon.py already sets 'authenticated' = False when it loads.)
+    st.session_state.remember_checked = True
+    if is_valid_remember_token(read_browser_cookie(REMEMBER_COOKIE)):
+        st.session_state.authenticated = True
 if 'authenticated' not in st.session_state:
     st.session_state.authenticated = False
 if 'current_view' not in st.session_state:
@@ -701,12 +770,18 @@ def show_login_page():
 
             with st.form("login_form"):
                 password = st.text_input("🔑 Password", type="password", placeholder="Enter your password", label_visibility="collapsed")
-                st.markdown("<br>", unsafe_allow_html=True)
+                remember_me = st.checkbox(f"Remember me for {REMEMBER_DAYS} days", value=True)
                 login_button = st.form_submit_button("Login to Dashboard", use_container_width=True, type="primary")
-                
+
                 if login_button:
-                    if password == "nick123":
+                    if hmac.compare_digest(password.encode(), APP_PASSWORD.encode()):
                         st.session_state.authenticated = True
+                        if remember_me:
+                            seconds = REMEMBER_DAYS * 86400
+                            st.session_state.cookie_action = ("set", make_remember_token(seconds), seconds)
+                        else:
+                            # Browser-session cookie: survives refreshes, gone when the browser closes.
+                            st.session_state.cookie_action = ("set", make_remember_token(SESSION_HOURS * 3600), None)
                         st.success("Login successful! Welcome.")
                         st.rerun()
                     else:
@@ -890,6 +965,7 @@ def show_amazon_environment():
         render_excel_grid_tab()
 
 # --- Main App Logic ---
+render_cookie_action()
 if not st.session_state.authenticated:
     show_login_page()
 else:
@@ -941,7 +1017,11 @@ else:
         if st.button("🛒 BidAuctionDepot Scraper", key="bidauctiondepot_btn", use_container_width=True): st.session_state.current_view = 'bidauctiondepot'; st.rerun()
             
         st.markdown('<hr style="margin: 2rem 0; border-color: var(--sidebar-border);">', unsafe_allow_html=True)
-        if st.button("🚪 Logout", key="logout_btn", use_container_width=True): st.session_state.authenticated = False; st.session_state.current_view = 'home'; st.rerun()
+        if st.button("🚪 Logout", key="logout_btn", use_container_width=True):
+            st.session_state.authenticated = False
+            st.session_state.cookie_action = ("clear",)  # forget this browser
+            st.session_state.current_view = 'home'
+            st.rerun()
 
     # --- Page/View Router ---
     view = st.session_state.current_view
