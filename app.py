@@ -153,31 +153,90 @@ def is_valid_remember_token(token):
     good = hmac.new(_remember_key(), expires.encode(), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig.encode(), good.encode())
 
-def read_browser_cookie(name):
+def read_server_cookie(name):
+    """Cookie as the server sees it. Works when running locally, but Streamlit Community
+    Cloud strips cookies before they reach the app, so there this is always None."""
     try:
         return st.context.cookies.get(name)
     except Exception:
         return None
 
-def render_cookie_action():
-    """Sets or deletes the remember-me cookie in the visitor's browser (tiny hidden script)."""
+# Tiny invisible browser helper: writes the remember-me cookie, and reads it back in the
+# browser and hands it to Python (this is what makes it work on Streamlit Cloud).
+_COOKIE_BRIDGE_JS = """
+export default function(component) {
+  const d = component.data || {};
+  try {
+    if (d.write) {
+      document.cookie = d.write + "; SameSite=Lax" + (location.protocol === "https:" ? "; Secure" : "");
+    }
+  } catch (e) {}
+  if (d.need) {
+    let token = "";
+    try {
+      const m = document.cookie.match(new RegExp("(?:^|;\\\\s*)" + d.name + "=([^;]*)"));
+      token = m ? decodeURIComponent(m[1]) : "";
+    } catch (e) {}
+    component.setStateValue("token", token);
+  }
+}
+"""
+try:
+    _cookie_bridge = st.components.v2.component("nextgen_cookie_bridge", js=_COOKIE_BRIDGE_JS)
+except Exception:
+    _cookie_bridge = None  # older Streamlit: fall back to the one-way writer below
+
+def sync_cookie_bridge(need_token):
+    """Runs once per page run. Applies any pending cookie write and, if need_token,
+    returns the browser's cookie: token string, "" (none), or None (browser not answered yet)."""
     action = st.session_state.get('cookie_action')
-    if not action:
-        return
-    if action[0] == "set":
+    write = None
+    if action and action[0] == "set":
         _, token, max_age = action
-        cookie = f"{REMEMBER_COOKIE}={token}; path=/" + (f"; max-age={int(max_age)}" if max_age else "")
+        write = f"{REMEMBER_COOKIE}={token}; path=/" + (f"; max-age={int(max_age)}" if max_age else "")
+    elif action:
+        write = f"{REMEMBER_COOKIE}=; path=/; max-age=0"
+
+    if _cookie_bridge is not None:
+        result = _cookie_bridge(
+            key="nextgen_cookie_bridge",
+            data={"name": REMEMBER_COOKIE, "write": write, "need": bool(need_token)},
+            default={"token": None},
+            on_token_change=lambda: None,
+        )
+        return getattr(result, "token", None) if need_token else None
+
+    if write:
+        components.html(f"""<script>
+        (function() {{
+          var doc = document, loc = location;
+          try {{ doc = window.parent.document; loc = window.parent.location; }} catch (e) {{}}
+          doc.cookie = "{write}; SameSite=Lax" + (loc.protocol === "https:" ? "; Secure" : "");
+        }})();
+        </script>""", height=0)
+    return "" if need_token else None
+
+def try_remembered_login():
+    """Signs a returning visitor straight in from the remember-me cookie (checked once per visit)."""
+    if st.session_state.get('remember_checked'):
+        sync_cookie_bridge(need_token=False)
+        return
+    token = read_server_cookie(REMEMBER_COOKIE)
+    if token is None:
+        token = sync_cookie_bridge(need_token=True)
+        if token is None:
+            return  # the browser answers in a moment and the page re-runs by itself
     else:
-        cookie = f"{REMEMBER_COOKIE}=; path=/; max-age=0"
-    components.html(f"""
-    <script>
-    (function() {{
-      var doc = document, loc = location;
-      try {{ doc = window.parent.document; loc = window.parent.location; }} catch (e) {{}}
-      doc.cookie = "{cookie}; SameSite=Lax" + (loc.protocol === "https:" ? "; Secure" : "");
-    }})();
-    </script>
-    """, height=0)
+        sync_cookie_bridge(need_token=False)
+    st.session_state.remember_checked = True
+    if is_valid_remember_token(token):
+        st.session_state.authenticated = True
+        # Ticked "Remember me": every visit pushes the 30 days forward again
+        # (saved to the browser on the next click, so the page doesn't load twice).
+        seconds_left = int(str(token).split(".", 1)[0]) - time.time()
+        if seconds_left > SESSION_HOURS * 3600:
+            seconds = REMEMBER_DAYS * 86400
+            st.session_state.cookie_action = ("set", make_remember_token(seconds), seconds)
 
 # Page Configuration
 st.set_page_config(
@@ -196,7 +255,8 @@ st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
-    /* hide the 0-height remember-me cookie script so it leaves no gap */
+    /* hide the invisible remember-me cookie helper so it leaves no gap */
+    .st-key-nextgen_cookie_bridge,
     div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     .element-container:has(iframe[height="0"]) { display: none !important; }
 
@@ -710,12 +770,6 @@ setTimeout(checkSidebar, 1000);
 """, unsafe_allow_html=True)
 
 # Session State Management
-if 'remember_checked' not in st.session_state:
-    # New visit (or page refresh): a valid remember-me cookie signs the user straight in.
-    # (Own flag, because amazon.py already sets 'authenticated' = False when it loads.)
-    st.session_state.remember_checked = True
-    if is_valid_remember_token(read_browser_cookie(REMEMBER_COOKIE)):
-        st.session_state.authenticated = True
 if 'authenticated' not in st.session_state:
     st.session_state.authenticated = False
 if 'current_view' not in st.session_state:
@@ -965,7 +1019,7 @@ def show_amazon_environment():
         render_excel_grid_tab()
 
 # --- Main App Logic ---
-render_cookie_action()
+try_remembered_login()  # remember-me: a returning visitor skips the password
 if not st.session_state.authenticated:
     show_login_page()
 else:
