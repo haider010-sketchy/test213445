@@ -10,6 +10,7 @@ import streamlit as st
 import pandas as pd
 import openai
 import os
+import re
 from dotenv import load_dotenv
 import time
 import io
@@ -101,13 +102,54 @@ CATEGORY_MAPPING = {
     10999: "Watches"
 }
 
+# GPT models in the dropdown: label -> model id.
+# OpenAI shuts old models down from time to time (gpt-5, gpt-5-mini and
+# gpt-5-nano stopped working on Dec 11, 2026). When that happens, change the
+# ids here. List of shutdown dates: https://developers.openai.com/api/docs/deprecations
+GPT_MODELS = {
+    "gpt-6-luna (Ultra-Fast & Cheapest)": "gpt-6-luna",
+    "gpt-6.1-terra (Balanced)": "gpt-6.1-terra",
+    "gpt-6.2-sol (Most Accurate)": "gpt-6.2-sol",
+}
+DEFAULT_MODEL = "gpt-6-luna"
+
+# OpenAI error codes that mean "no credit / spending limit reached"
+BILLING_ERROR_CODES = {
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+}
+
+
+class OpenAISetupError(Exception):
+    """A problem every title would hit (model shut down, bad key, no credit),
+    so there is no point in retrying or in trying the remaining titles."""
+
+
 # Initialize OpenAI API
 OPENAI_API_KEY = st.secrets.get("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY"))
 if OPENAI_API_KEY:
     openai.api_key = OPENAI_API_KEY
 
 
-def get_category_from_gpt(title, model="gpt-5-nano", max_retries=3):
+def _setup_problem(error, model):
+    """Plain-English message if this OpenAI error would hit every title, else None."""
+    code = getattr(error, 'code', None)
+    if code in BILLING_ERROR_CODES or getattr(error, 'type', None) == "insufficient_quota":
+        return ("The OpenAI account has no credit left or reached its spending limit. "
+                "Check Billing and Limits at platform.openai.com, then run the file again.")
+    if isinstance(error, openai.NotFoundError):
+        return (f"OpenAI does not offer the model '{model}' to this account (it may have been shut down). "
+                "Choose another GPT model at the top and run the file again.")
+    if isinstance(error, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return f"OpenAI refused the API key: {error}"
+    return None
+
+
+def get_category_from_gpt(title, model=DEFAULT_MODEL, max_retries=3):
     """
     Use GPT to analyze a product title and return its matching category code.
 
@@ -115,6 +157,7 @@ def get_category_from_gpt(title, model="gpt-5-nano", max_retries=3):
     small retry with backoff so concurrent calls survive transient/rate-limit
     errors.
     Returns (category_code, None) on success or (None, error_message) on failure.
+    Raises OpenAISetupError when the problem would hit every title.
     """
     if not OPENAI_API_KEY:
         return None, "OpenAI API key not configured"
@@ -141,6 +184,7 @@ Category Code:"""
         try:
             response = openai.chat.completions.create(
                 model=model,
+                reasoning_effort="low",
                 messages=[
                     {"role": "system", "content": "You are a product categorization expert. Return only numeric category codes."},
                     {"role": "user", "content": prompt}
@@ -149,16 +193,18 @@ Category Code:"""
 
             category_code = response.choices[0].message.content.strip()
 
-            try:
-                code = int(category_code)
-                if code in CATEGORY_MAPPING:
-                    return code, None
-                else:
-                    return None, f"Invalid category code: {code}"
-            except ValueError:
-                return None, f"GPT returned non-numeric value: {category_code}"
+            number = re.search(r"\b\d{5}\b", category_code)
+            if not number:
+                return None, f"GPT returned no category code: {category_code}"
+            code = int(number.group())
+            if code in CATEGORY_MAPPING:
+                return code, None
+            return None, f"Invalid category code: {code}"
 
         except Exception as e:
+            problem = _setup_problem(e, model)
+            if problem:
+                raise OpenAISetupError(problem) from e
             last_error = e
             # Back off and retry on transient/rate-limit errors
             if attempt < max_retries - 1:
@@ -230,7 +276,7 @@ def _render_file_metrics(ui, state):
     ui['failed'].metric("❌ Failed/Skipped", state['failed'])
 
 
-def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
+def process_files_concurrently(jobs, model=DEFAULT_MODEL, max_workers=5):
     """
     Process ALL files at the same time.
 
@@ -252,6 +298,7 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
     st.markdown("### ⏳ Processing all files at the same time")
     overall_bar = st.progress(0.0)
     overall_caption = st.empty()
+    problem_box = st.empty()   # shows WHY titles fail, while the run is still going
 
     # Set up a live progress block for each file and collect its rows
     for fid, job in enumerate(jobs):
@@ -308,6 +355,19 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
     # "Parallel speed" setting adds more workers on top to go faster.
     effective_workers = max(int(max_workers), len(jobs))
 
+    # Once one title hits a problem that every title would hit, the remaining
+    # ones are not sent to OpenAI: they get the same reason at once.
+    setup_problem = []
+
+    def map_title(title):
+        if setup_problem:
+            return None, setup_problem[0]
+        try:
+            return get_category_from_gpt(title, model)
+        except OpenAISetupError as e:
+            setup_problem.append(str(e))
+            return None, setup_problem[0]
+
     # Run every title concurrently across all files
     overall_done = 0
     if overall_total == 0:
@@ -316,7 +376,7 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
             future_map = {
-                executor.submit(get_category_from_gpt, title, model): (fid, idx)
+                executor.submit(map_title, title): (fid, idx)
                 for (fid, idx, title) in tasks
             }
 
@@ -335,6 +395,10 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
                 else:
                     state['failed'] += 1
                     state['failed_items'].append(f"Row {idx + 2}: {error}")
+                    if setup_problem:
+                        problem_box.error(f"❌ Category mapping stopped. {setup_problem[0]}")
+                    else:
+                        problem_box.warning(f"⚠️ Last failed title (row {idx + 2}): {error}")
 
                 # Live UI update (main thread only)
                 _render_file_metrics(ui[fid], state)
@@ -347,7 +411,10 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
                 )
 
     overall_bar.progress(1.0)
-    overall_caption.success("✅ All files processed!")
+    if setup_problem:
+        overall_caption.error("❌ Category mapping did not finish. Failed rows keep the category they had in your file.")
+    else:
+        overall_caption.success("✅ All files processed!")
 
     # Build the output files
     results = []
@@ -361,6 +428,7 @@ def process_files_concurrently(jobs, model="gpt-5-nano", max_workers=5):
             'failed': state['failed'],
             'total': state['total'],
             'failed_items': state['failed_items'],
+            'problem': setup_problem[0] if setup_problem else None,
         })
     return results
 
@@ -436,15 +504,9 @@ def render_category_mapper():
 
     model_option = st.selectbox(
         "Select GPT Model",
-        ["gpt-5-nano (Ultra-Fast & Cheapest)", "gpt-5-mini (Balanced)", "gpt-5 (Most Accurate)"]
+        list(GPT_MODELS)
     )
-
-    if "nano" in model_option:
-        model = "gpt-5-nano"
-    elif "mini" in model_option:
-        model = "gpt-5-mini"
-    else:
-        model = "gpt-5"
+    model = GPT_MODELS[model_option]
 
     MAX_FILES = 5
     uploaded_files = st.file_uploader(
@@ -553,7 +615,8 @@ def render_category_mapper():
                     except Exception:
                         pass
 
-                st.success("✅ Processing completed!")
+                if not any(r['problem'] for r in results):
+                    st.success("✅ Processing completed!")
 
     # --- Download section (persists across reruns within the session) ---
     if st.session_state.category_results:
